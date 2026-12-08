@@ -6,7 +6,7 @@ const { readJSON, writeJSON, BLOG_CATEGORIES, formatDrawMonth } = require("./adm
 const { seedAdminUsers } = require("./admin/auth");
 const { syncGoogleReviews, PLACE_ID, SAGO_PLACE_ID } = require("./admin/reviews");
 const { t } = require("./translations");
-const { priceFreshness } = require("./price-freshness");
+const { priceFreshness, buildGasSeoMeta } = require("./price-freshness");
 const { defaultCategories, defaultFaqs } = require("./category-data");
 const { complexBusinesses } = require("./complex-data");
 const googleMapsPlaceUrl = `https://www.google.com/maps/place/?q=place_id:${PLACE_ID}`;
@@ -459,7 +459,7 @@ function siteJsonLd() {
   const gp = loadGasPrices();
   if (gp && data.department && data.department[0]) {
     const fuelOffers = [];
-    if (gp.regular && !isNaN(parseFloat(gp.regular))) {
+    if (gp.regular && parseFloat(gp.regular) > 0) {
       fuelOffers.push({
         "@type": "Offer",
         name: "Regular Gasoline",
@@ -474,7 +474,7 @@ function siteJsonLd() {
         },
       });
     }
-    if (gp.diesel && !isNaN(parseFloat(gp.diesel))) {
+    if (gp.diesel && parseFloat(gp.diesel) > 0) {
       fuelOffers.push({
         "@type": "Offer",
         name: "Clear Diesel",
@@ -489,7 +489,7 @@ function siteJsonLd() {
         },
       });
     }
-    if (gp.premium && !isNaN(parseFloat(gp.premium))) {
+    if (gp.premium && parseFloat(gp.premium) > 0) {
       fuelOffers.push({
         "@type": "Offer",
         name: "Premium Gasoline",
@@ -1277,10 +1277,17 @@ function homePage(lang = "en") {
     </main>`;
 
   const jsonLd = [{ ...siteJsonLd(), name: "L&M Enterprises" }, faqJsonLd(), complexJsonLd()];
+  const homeMeta = buildGasSeoMeta({
+    page: "home",
+    prices: gp,
+    lang,
+    fallbackTitle: t(lang, "meta.homeTitle"),
+    fallbackDescription: t(lang, "meta.homeDescription"),
+  });
 
   return pageTemplate({
-    title: t(lang, "meta.homeTitle"),
-    description: t(lang, "meta.homeDescription"),
+    title: homeMeta.title,
+    description: homeMeta.description,
     canonicalPath: "/",
     keywords: [
       "tyendinaga gas prices today",
@@ -1679,12 +1686,23 @@ function categoryPage(category, lang = "en") {
       </section>
     </main>`;
 
-  const pageTitle =
+  const fallbackTitle =
     lang === "fr" && category.metaTitleFr
       ? category.metaTitleFr
       : category.metaTitle || `${category.searchTitle} | L&M Enterprises`;
-  const pageDescription =
+  const fallbackDescription =
     lang === "fr" && category.descriptionFr ? category.descriptionFr : category.description;
+  const gasMeta = isGas
+    ? buildGasSeoMeta({
+        page: "station",
+        prices: gp,
+        lang,
+        fallbackTitle,
+        fallbackDescription,
+      })
+    : null;
+  const pageTitle = gasMeta ? gasMeta.title : fallbackTitle;
+  const pageDescription = gasMeta ? gasMeta.description : fallbackDescription;
 
   return pageTemplate({
     title: pageTitle,
@@ -2449,6 +2467,11 @@ for (const slug of categorySlugs) {
     const cats = loadCategories();
     const category = cats.find((c) => c.slug === slug);
     if (!category) return res.status(404).send(notFoundPage(req.lang));
+    if (slug === "gas-station-deseronto") {
+      res.set("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.set("Pragma", "no-cache");
+      res.set("Expires", "0");
+    }
     res.send(categoryPage(category, req.lang));
   });
 }

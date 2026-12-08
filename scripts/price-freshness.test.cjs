@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { priceFreshness } = require('../price-freshness');
+const { priceFreshness, parseFuelPriceCents, buildGasSeoMeta, DAY_MS } = require('../price-freshness');
 
 test('old, missing and future update times cannot establish current prices', () => {
   const now = Date.parse('2026-10-19T01:00:00Z');
@@ -12,6 +12,99 @@ test('old, missing and future update times cannot establish current prices', () 
   assert.equal(priceFreshness({lastUpdatedAt:'2026-10-18T01:00:00Z'}, now).state, 'stale');
   for (const value of [undefined, 'invalid', '2026-10-20T01:00:00Z']) {
     assert.equal(priceFreshness({lastUpdatedAt:value, updatedLabel:'Updated today'}, now).state, 'unknown');
+  }
+});
+
+test('buildGasSeoMeta injects live posted prices within SERP limits and falls back safely', () => {
+  assert.equal(parseFuelPriceCents('119.9'), '119.9¢/L');
+  assert.equal(parseFuelPriceCents('120'), '120.0¢/L');
+  for (const bad of [null, undefined, '', '0', '0.00', '-10', '1000', '119.9<script>', 'abc']) {
+    assert.equal(parseFuelPriceCents(bad), null, `expected null for ${String(bad)}`);
+  }
+
+  const now = Date.parse('2026-12-08T18:00:00Z');
+  const fallbackHome = {
+    page: 'home',
+    lang: 'en',
+    fallbackTitle: 'Tyendinaga & Deseronto Gas Prices — Regular & Diesel | L&M',
+    fallbackDescription: 'View posted gas and diesel prices and their update date in Tyendinaga & Deseronto (Hwy 49, 5 min off Hwy 401). Full-service Regular, Premium & Diesel.',
+    now,
+  };
+  const fallbackStation = {
+    page: 'station',
+    lang: 'en',
+    fallbackTitle: 'Deseronto & Tyendinaga Gas Prices — SAGO Pumps | L&M',
+    fallbackDescription: 'Posted Regular, Premium & Diesel pump prices in Deseronto & Tyendinaga: 39–43 Dundas St (Hwy 49, 5 min off Hwy 401 Exit 570). Full-service, open 6am–10pm.',
+    now,
+  };
+
+  // Fresh (< 24h) includes Today + Regular in title and Regular + Diesel + date + Hwy 49/401 in description
+  const freshPrices = { regular: '154.9', diesel: '199.9', lastUpdatedAt: new Date(now - 2 * 60 * 60 * 1000).toISOString() };
+  const freshHome = buildGasSeoMeta({ ...fallbackHome, prices: freshPrices });
+  assert.equal(freshHome.hasPrice, true);
+  assert.equal(freshHome.isFresh, true);
+  assert.ok(freshHome.title.length <= 60, `freshHome title ${freshHome.title.length}: ${freshHome.title}`);
+  assert.ok(freshHome.description.length <= 155, `freshHome desc ${freshHome.description.length}: ${freshHome.description}`);
+  assert.ok(freshHome.title.includes('Today') && freshHome.title.includes('154.9¢/L'));
+  assert.ok(freshHome.description.includes('154.9¢/L') && freshHome.description.includes('199.9¢/L') && freshHome.description.includes('Hwy 49') && freshHome.description.includes('Hwy 401'));
+
+  const freshStation = buildGasSeoMeta({ ...fallbackStation, prices: freshPrices });
+  assert.ok(freshStation.title.length <= 60, `freshStation title ${freshStation.title.length}: ${freshStation.title}`);
+  assert.ok(freshStation.description.length <= 155, `freshStation desc ${freshStation.description.length}: ${freshStation.description}`);
+  assert.ok(freshStation.title.startsWith('Deseronto Gas Prices Today (154.9¢/L)'));
+  assert.ok(freshStation.description.includes('154.9¢/L') && freshStation.description.includes('199.9¢/L') && freshStation.description.includes('39–43 Dundas St'));
+
+  // Posted within 45d (>= 24h) still shows posted price WITHOUT claiming "Today"
+  const postedPrices = { regular: '119.9', diesel: '199.9', lastUpdatedAt: '2026-11-24T15:17:09.972Z' };
+  const postedStation = buildGasSeoMeta({ ...fallbackStation, prices: postedPrices });
+  assert.equal(postedStation.hasPrice, true);
+  assert.equal(postedStation.isFresh, false);
+  assert.ok(postedStation.title.length <= 60);
+  assert.ok(postedStation.description.length <= 155);
+  assert.ok(postedStation.title.includes('119.9¢/L') && !postedStation.title.includes('Today'));
+  assert.ok(postedStation.description.includes('Nov 24, 2026') && postedStation.description.includes('119.9¢/L') && postedStation.description.includes('199.9¢/L'));
+
+  // Worst-case long date (Sept 28, 2026) and high prices stay within limits for EN & FR
+  const septNow = Date.parse('2026-09-29T12:00:00Z');
+  const worstPrices = { regular: '299.9', diesel: '299.9', lastUpdatedAt: '2026-09-28T15:00:00Z' };
+  for (const lang of ['en', 'fr']) {
+    for (const page of ['home', 'station']) {
+      const meta = buildGasSeoMeta({
+        page,
+        lang,
+        prices: worstPrices,
+        fallbackTitle: fallbackHome.fallbackTitle,
+        fallbackDescription: fallbackHome.fallbackDescription,
+        now: septNow,
+      });
+      assert.ok(meta.title.length <= 60, `${lang}/${page} title ${meta.title.length}: ${meta.title}`);
+      assert.ok(meta.description.length <= 155, `${lang}/${page} desc ${meta.description.length}: ${meta.description}`);
+      assert.ok(!meta.title.endsWith('…'), `${lang}/${page} title unexpectedly truncated: ${meta.title}`);
+      assert.ok(!meta.description.endsWith('…'), `${lang}/${page} desc unexpectedly truncated: ${meta.description}`);
+    }
+  }
+
+  // Regular-only (missing diesel) omits diesel cleanly
+  const regularOnly = buildGasSeoMeta({
+    ...fallbackStation,
+    prices: { regular: '129.9', diesel: '0.00', lastUpdatedAt: new Date(now - 3600000).toISOString() },
+  });
+  assert.equal(regularOnly.hasPrice, true);
+  assert.ok(regularOnly.description.includes('129.9¢/L') && !regularOnly.description.includes('0.00') && !regularOnly.description.includes('Diesel'));
+
+  // Expired (> 45d), unknown timestamp, missing or zero regular all fall back cleanly
+  const fallbacks = [
+    { regular: '119.9', diesel: '199.9', lastUpdatedAt: new Date(now - 46 * DAY_MS).toISOString() },
+    { regular: '119.9', diesel: '199.9', lastUpdatedAt: null },
+    { regular: '119.9', diesel: '199.9', lastUpdatedAt: new Date(now + DAY_MS).toISOString() },
+    { regular: '0.00', diesel: '199.9', lastUpdatedAt: new Date(now - 1000).toISOString() },
+    { regular: null, diesel: null, lastUpdatedAt: new Date(now - 1000).toISOString() },
+  ];
+  for (const prices of fallbacks) {
+    const meta = buildGasSeoMeta({ ...fallbackStation, prices });
+    assert.equal(meta.hasPrice, false);
+    assert.equal(meta.title, fallbackStation.fallbackTitle);
+    assert.equal(meta.description, fallbackStation.fallbackDescription);
   }
 });
 
@@ -85,15 +178,30 @@ test('real English/French pages disclose old or unknown prices without changing 
     const homeEn = extractMeta(recent);
     assert.ok(homeEn.title.length >= 50 && homeEn.title.length <= 60, `home title length: ${homeEn.title.length}`);
     assert.ok(homeEn.title.includes('Tyendinaga & Deseronto Gas Prices'));
-    assert.ok(homeEn.desc.length <= 156, `home desc length: ${homeEn.desc.length}`);
-    assert.ok(homeEn.desc.toLowerCase().includes('view posted gas and diesel prices and their update date'));
+    assert.ok(homeEn.title.includes('123.4¢/L'), `expected live price in home title: ${homeEn.title}`);
+    assert.ok(homeEn.desc.length <= 155, `home desc length: ${homeEn.desc.length}`);
+    assert.ok(homeEn.desc.includes('123.4¢/L') && homeEn.desc.includes('134.5¢/L') && homeEn.desc.includes('Hwy 49') && homeEn.desc.includes('Hwy 401'));
 
     const stationEn = extractMeta(await get('/gas-station-deseronto'));
     assert.ok(stationEn.title.length >= 45 && stationEn.title.length <= 60, `station title length: ${stationEn.title.length}`);
-    assert.ok(stationEn.title.startsWith('Deseronto & Tyendinaga Gas Prices'));
+    assert.ok(stationEn.title.startsWith('Deseronto Gas Prices Today (123.4¢/L)'));
     assert.ok(!stationEn.title.startsWith('Tyendinaga & Deseronto Gas Prices'));
-    assert.ok(stationEn.desc.length <= 156, `station desc length: ${stationEn.desc.length}`);
+    assert.ok(stationEn.desc.length <= 155, `station desc length: ${stationEn.desc.length}`);
+    assert.ok(stationEn.desc.includes('123.4¢/L') && stationEn.desc.includes('134.5¢/L'));
     assert.ok(stationEn.desc.includes('39–43 Dundas St') && stationEn.desc.includes('6am–10pm'));
+
+    // Stale (14 days old, within 45d window) keeps posted price without saying "Today"
+    await writePrices({ ...source, lastUpdatedAt: new Date(Date.now() - 14 * DAY_MS).toISOString() });
+    const postedStation = extractMeta(await get('/gas-station-deseronto'));
+    assert.ok(postedStation.title.length <= 60 && postedStation.title.includes('123.4¢/L') && !postedStation.title.includes('Today'));
+    assert.ok(postedStation.desc.length <= 155 && postedStation.desc.includes('123.4¢/L') && postedStation.desc.includes('134.5¢/L'));
+
+    // Missing price falls back to static title/description without showing 0.00
+    await writePrices({ ...source, regular: '0.00', lastUpdatedAt: new Date().toISOString() });
+    const fallbackHomeEn = extractMeta(await get('/'));
+    assert.ok(fallbackHomeEn.title.length <= 60 && !fallbackHomeEn.title.includes('0.00'));
+    assert.ok(fallbackHomeEn.desc.length <= 155 && fallbackHomeEn.desc.toLowerCase().includes('view posted gas and diesel prices and their update date'));
+    await writePrices({ ...source, lastUpdatedAt: new Date().toISOString() });
 
     const cheapGasMeta = extractMeta(blogHtml);
     assert.ok(cheapGasMeta.title.length <= 60, `cheap-gas blog title length: ${cheapGasMeta.title.length}`);
