@@ -244,11 +244,105 @@ test('real English/French pages disclose old or unknown prices without changing 
     const blogFr = extractMeta(await get('/blog/cheapest-gas-prices-deseronto-tyendinaga-near-401?lang=fr'));
     assert.ok(blogFr.title.length <= 60, `blog FR title length: ${blogFr.title.length}`);
     assert.ok(blogFr.desc.length <= 156, `blog FR desc length: ${blogFr.desc.length}`);
+
+    // Without GAS_PRICE_SYNC_SECRET configured, POST /api/gas-prices fails closed (503)
+    const unconfigured = await fetch(`http://127.0.0.1:${port}/api/gas-prices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer any-token-value-1234567890' },
+      body: JSON.stringify({ regular: '119.9' }),
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(unconfigured.status, 503);
   } finally {
     child.kill();
     await exited;
     const relative = path.relative(tempRoot,path.resolve(dataDir));
     if (relative.startsWith('..') || path.isAbsolute(relative) || !relative.startsWith('lnm-price-check-')) throw new Error('Refusing unexpected cleanup path');
+    await fs.rm(dataDir,{recursive:true,force:true});
+  }
+});
+
+test('POST /api/gas-prices validates bearer secret, rejects bad input, updates board and audits', async () => {
+  const root = path.resolve(__dirname, '..');
+  const tempRoot = path.resolve(os.tmpdir());
+  const dataDir = await fs.mkdtemp(path.join(tempRoot, 'lnm-price-sync-'));
+  await fs.writeFile(path.join(dataDir, 'admin-users.json'), JSON.stringify([{ id:'disabled-fixture', username:'disabled-fixture', isActive:false, role:'viewer', passwordHash:'not-an-authentication-credential' }]));
+  const initial = { regular:'119.9', premium:'149.9', dyedDiesel:'189.9', diesel:'199.9', updatedLabel:'Nov 24, 2026', lastUpdatedAt:'2026-11-24T15:17:09.972Z' };
+  await fs.writeFile(path.join(dataDir, 'gas-prices.json'), JSON.stringify(initial));
+  const syncSecret = 'synthetic-test-gas-sync-secret-32chars';
+  const env = Object.fromEntries(['PATH','SystemRoot','WINDIR','TEMP','TMP'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+  Object.assign(env, { PORT:'0', HOST:'127.0.0.1', DATA_DIR:dataDir, COOKIE_SECRET:'synthetic-local-price-sync', GAS_PRICE_SYNC_SECRET:syncSecret, NODE_ENV:'test' });
+  const child = spawn(process.execPath, ['server.js'], { cwd:root, windowsHide:true, env, stdio:['ignore','pipe','pipe'] });
+  const exited = new Promise(resolve => child.once('exit', resolve));
+  let output = '';
+  child.stdout.on('data', bytes=>{ output = (output + bytes).slice(-20000); });
+  child.stderr.on('data', bytes=>{ output = (output + bytes).slice(-20000); });
+  try {
+    const port = await new Promise((resolve,reject)=>{
+      const timeout = setTimeout(()=>reject(new Error('Fixture server did not start: '+output)), 15000);
+      const inspect = bytes=>{ const match=String(bytes).match(/listening on (\d+)/); if(match){clearTimeout(timeout);resolve(Number(match[1]));} };
+      child.stdout.on('data', inspect);
+      child.once('error', error=>{clearTimeout(timeout);reject(error);});
+      child.once('exit', ()=>{clearTimeout(timeout);reject(new Error('Fixture server exited before readiness'));});
+    });
+    const post = (body, token = syncSecret) => fetch(`http://127.0.0.1:${port}/api/gas-prices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    // Unauthorized without token or with wrong token
+    assert.equal((await post({ regular: '119.9' }, '')).status, 401);
+    assert.equal((await post({ regular: '119.9' }, 'wrong-secret-token-value-123456')).status, 401);
+
+    // Rejects invalid regular or out-of-range grades
+    for (const bad of [{}, { regular: '0.00' }, { regular: '999.9' }, { regular: '119.9', diesel: '-5' }, { regular: '119.9<script>' }]) {
+      assert.equal((await post(bad)).status, 400, `expected 400 for ${JSON.stringify(bad)}`);
+    }
+
+    // Valid full sync updates gas-prices.json, stamps fresh lastUpdatedAt, preserves omitted grades, writes audit log
+    const res1 = await post({ regular: '119.9', premium: '149.9', diesel: '205.9', dyedDiesel: '195.9', source: 'wiztec-ohwista' });
+    assert.equal(res1.status, 200);
+    const data1 = await res1.json();
+    assert.equal(data1.ok, true);
+    assert.equal(data1.changed, true);
+    assert.equal(data1.prices.regular, '119.9');
+    assert.equal(data1.prices.diesel, '205.9');
+    assert.equal(data1.prices.dyedDiesel, '195.9');
+    assert.equal(priceFreshness(data1.prices).state, 'recent');
+
+    // Partial sync (only regular) preserves previously synced premium/diesels and reports changed=false
+    const res2 = await post({ regular: '119.9', source: 'wiztec-ohwista' });
+    assert.equal(res2.status, 200);
+    const data2 = await res2.json();
+    assert.equal(data2.changed, false);
+    assert.equal(data2.prices.diesel, '205.9');
+    assert.equal(data2.prices.dyedDiesel, '195.9');
+
+    // Public GET and HTML immediately reflect updated fresh prices
+    const getApi = await fetch(`http://127.0.0.1:${port}/api/gas-prices`);
+    assert.equal(getApi.status, 200);
+    assert.match(getApi.headers.get('cache-control') || '', /no-store/);
+    const live = await getApi.json();
+    assert.equal(live.diesel, '205.9');
+    assert.equal(live.dyedDiesel, '195.9');
+
+    const stationHtml = await (await fetch(`http://127.0.0.1:${port}/gas-station-deseronto`)).text();
+    assert.ok(stationHtml.includes('Deseronto Gas Prices Today (119.9¢/L)'));
+    assert.ok(stationHtml.includes('205.9'));
+    assert.ok(stationHtml.includes('195.9'));
+
+    const audit = JSON.parse(await fs.readFile(path.join(dataDir, 'audit-log.json'), 'utf8'));
+    assert.equal(audit.length, 2);
+    assert.equal(audit[0].adminUsername, 'sync:wiztec-ohwista');
+    assert.equal(audit[0].actionType, 'sync-update');
+    assert.equal(audit[1].actionType, 'sync-refresh');
+  } finally {
+    child.kill();
+    await exited;
+    const relative = path.relative(tempRoot,path.resolve(dataDir));
+    if (relative.startsWith('..') || path.isAbsolute(relative) || !relative.startsWith('lnm-price-sync-')) throw new Error('Refusing unexpected cleanup path');
     await fs.rm(dataDir,{recursive:true,force:true});
   }
 });

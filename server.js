@@ -3,6 +3,7 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { readJSON, writeJSON, BLOG_CATEGORIES, formatDrawMonth } = require("./admin/data");
+const { appendAuditLog } = require("./admin/audit");
 const { seedAdminUsers } = require("./admin/auth");
 const { syncGoogleReviews, PLACE_ID, SAGO_PLACE_ID } = require("./admin/reviews");
 const { t } = require("./translations");
@@ -2359,8 +2360,52 @@ app.post("/contact", (req, res) => {
   }));
 });
 
-/* ── Gas Prices API (for SPA homepage) ── */
+/* ── Gas Prices API (for SPA homepage + authenticated live sync) ── */
+const gasSyncRateLimit = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of gasSyncRateLimit) {
+    if (now > entry.resetTime) gasSyncRateLimit.delete(ip);
+  }
+}, 600000).unref();
+
+function timingSafeSecretEqual(provided, expected) {
+  const a = crypto.createHash("sha256").update(String(provided || ""), "utf8").digest();
+  const b = crypto.createHash("sha256").update(String(expected || ""), "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function normalizeSyncPrice(raw, { allowZero = false } = {}) {
+  if (raw === undefined || raw === null || raw === "") return { omitted: true };
+  if (typeof raw !== "string" && typeof raw !== "number") return { error: "must be a number or numeric string" };
+  const trimmed = String(raw).trim();
+  if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(trimmed)) return { error: "must be a positive number in cents/L" };
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return { error: "must be finite" };
+  if (num === 0) {
+    return allowZero ? { value: "0.00" } : { error: "must be between 50.0 and 499.9 cents/L" };
+  }
+  if (num < 50 || num > 499.9) return { error: "must be between 50.0 and 499.9 cents/L" };
+  return { value: num.toFixed(1) };
+}
+
+function formatTorontoDateLabel(date = new Date()) {
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Toronto",
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
 app.get("/api/gas-prices", (_req, res) => {
+  res.set("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.set("Pragma", "no-cache");
+  res.set("Expires", "0");
   const gp = loadGasPrices();
   res.json({
     regular: gp.regular || "0.00",
@@ -2370,6 +2415,88 @@ app.get("/api/gas-prices", (_req, res) => {
     updatedLabel: gp.updatedLabel || "",
     lastUpdatedAt: gp.lastUpdatedAt || null,
   });
+});
+
+app.post("/api/gas-prices", express.json({ limit: "8kb" }), (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const entry = gasSyncRateLimit.get(ip) || { count: 0, resetTime: now + 3600000 };
+  if (now > entry.resetTime) { entry.count = 0; entry.resetTime = now + 3600000; }
+  entry.count++;
+  gasSyncRateLimit.set(ip, entry);
+  if (entry.count > 60) {
+    return res.status(429).json({ error: "Too many requests" });
+  }
+
+  const secret = (process.env.GAS_PRICE_SYNC_SECRET || "").trim();
+  if (secret.length < 24) {
+    return res.status(503).json({ error: "Gas price sync not configured" });
+  }
+
+  const auth = String(req.headers.authorization || "");
+  const match = auth.match(/^Bearer\s+(\S+)$/i);
+  if (!match || !timingSafeSecretEqual(match[1], secret)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : null;
+  if (!body) {
+    return res.status(400).json({ error: "JSON object body required" });
+  }
+
+  const reg = normalizeSyncPrice(body.regular, { allowZero: false });
+  if (reg.omitted || reg.error) {
+    return res.status(400).json({ error: `Invalid regular price: ${reg.error || "required"}` });
+  }
+
+  const oldPrices = loadGasPrices();
+  const next = {
+    regular: reg.value,
+    premium: oldPrices.premium || "0.00",
+    dyedDiesel: oldPrices.dyedDiesel || "0.00",
+    diesel: oldPrices.diesel || "0.00",
+    updatedLabel: "",
+    lastUpdatedAt: new Date().toISOString(),
+  };
+
+  for (const field of ["premium", "dyedDiesel", "diesel"]) {
+    const parsed = normalizeSyncPrice(body[field], { allowZero: true });
+    if (parsed.error) {
+      return res.status(400).json({ error: `Invalid ${field} price: ${parsed.error}` });
+    }
+    if (!parsed.omitted) {
+      next[field] = parsed.value;
+    }
+  }
+
+  if (typeof body.updatedLabel === "string" && body.updatedLabel.trim()) {
+    next.updatedLabel = body.updatedLabel.trim().replace(/[\u0000-\u001f<>]/g, "").slice(0, 64);
+  } else {
+    next.updatedLabel = formatTorontoDateLabel();
+  }
+
+  const source =
+    typeof body.source === "string" && /^[a-zA-Z0-9._-]{1,40}$/.test(body.source.trim())
+      ? body.source.trim()
+      : "api-sync";
+
+  const changed =
+    oldPrices.regular !== next.regular ||
+    oldPrices.premium !== next.premium ||
+    oldPrices.dyedDiesel !== next.dyedDiesel ||
+    oldPrices.diesel !== next.diesel;
+
+  writeJSON("gas-prices.json", next);
+  appendAuditLog({
+    req: { session: { username: `sync:${source}`, userId: "api-sync" }, ip: req.ip, connection: req.connection },
+    actionType: changed ? "sync-update" : "sync-refresh",
+    entityType: "gas-prices",
+    oldValue: oldPrices,
+    newValue: next,
+  });
+
+  res.json({ ok: true, changed, prices: next });
 });
 
 app.get(/^\/(api)(\/|$)/, (_req, res) => {
